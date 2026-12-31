@@ -224,6 +224,14 @@ log_step_end "Health check"
 
 start_mini_services
 
+# ScrapeGraphAI service (top-level dir, not under mini-services/) — port 5100
+if [ -d "$PROJECT_DIR/scrapegraph-service" ]; then
+  PYBIN="/home/z/.venv/bin/python3"
+  [ -x "$PYBIN" ] || PYBIN="python3"
+  (cd "$PROJECT_DIR/scrapegraph-service" && nohup "$PYBIN" server.py >> "$PROJECT_DIR/.zscripts/scrapegraph-service.log" 2>&1 &)
+  echo "[scrapegraph] started on :5100 (log: .zscripts/scrapegraph-service.log)"
+fi
+
 echo "Next.js production server is running (detached process, survives tini reaper)."
 
 # Keep the script alive with a lightweight monitoring loop

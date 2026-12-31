@@ -21,7 +21,7 @@ ROUTES=(
 )
 echo "===== API ROUTES (GET) ====="
 for r in "${ROUTES[@]}"; do
-  resp=$(curl -s -w "\n%{http_code}" --max-time 90 "$BASE$r" 2>/dev/null)
+  resp=$(curl -s -w "\n%{http_code}" --max-time 90 ${COOKIE:+-H "Cookie: $COOKIE"} "$BASE$r" 2>/dev/null)
   code=$(echo "$resp" | tail -1)
   echo "$code $r"
 done

@@ -15,7 +15,7 @@ export async function POST(request: NextRequest) {
     // Build search query
     const query = `${category} in ${location}`;
 
-    const response = await fetch(`/api/v1/search?${searchParams.toString()}`, {
+    const response = await fetch(`http://localhost:5340/search?${searchParams.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -58,7 +58,7 @@ export async function POST(request: NextRequest) {
       const biz = results[i];
       if (biz.website && !biz.emails?.length) {
         try {
-          const emailResp = await fetch(`/api/v1/extract-emails?${searchParams.toString()}`, {
+          const emailResp = await fetch(`http://localhost:5340/extract-email?${searchParams.toString()}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ website_url: biz.website }),

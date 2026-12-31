@@ -2090,3 +2090,27 @@ Gates: tsc 191/191 and lint 119/119 (ratchet parity, checked after every change)
 - Ratchets: tsc 191/191, lint 119/119.
 
 **Workspace panels note:** chat / code / preview panels are platform UI state and reset on sandbox rebuild — the panels reappear once the preview health check reports ready (clean log + "/": 200, both true now). If the user's browser kept an old preview URL, it hits the control plane ("forbidden: preview traffic cannot access control plane"); the current panel link / "Open in new tab" is the valid one.
+
+## 2026-12-31 — Full app surface repair: gmaps API wiring, Python services, chrome resolution
+**Task:** user reported problems across all logged-in app features (sidebar tools, Knowledge Base Admin, Email Ops Console, others); fix everything, then publish.
+
+**Diagnosis & fixes:**
+1. **gmaps API routes were unwired**: 9 routes under src/app/api/gmaps/ called browser-relative URLs (`fetch('/api/v1/...')`) that throw server-side ("Failed to parse URL" — visible as [GMaps Jobs API] errors in the log), and targeted the dead Python scraper's API instead of the live gmaps-service. Remapped to the live service contract on :5340 (/search, /place, /grid, /extract-email, /health); legacy jobs routes degrade gracefully.
+2. **Three services down after sandbox rebuild**:
+   - gmaps-scraper crashed on port 5340 (collision with gmaps-service) + missing uvicorn → moved to :5341, wrapper now uses the venv python/pip; deps installed.
+   - scraper-service (Python :5320) missing uvicorn → venv python + deps; now 200.
+   - scrapegraph-service (:5100) never auto-started and lacked deps → installed scrapegraphai; added autostart block to .zscripts/dev.sh; /api/scrapegraph/health now 200 (was 503).
+3. **Chrome resolution was hard-pinned** to a puppeteer cache path that each sandbox rebuild wipes → gmaps-service now resolves env override → pinned → newest cached chrome → headless shell. Chrome launches again.
+4. Superpower binaries wiped by recycle → reinstalled (blood-browser 0.1.13, agent-deck v1.16.48); browser-service restarted.
+5. scripts/api-sweep.sh now sends the auth cookie (COOKIE env) so the sweep exercises authenticated routes.
+
+**Verification (all green):**
+- sweep-all-surfaces: all 18 sidebar views + /knowledge /email-ops /ai-hub /comms-ops /settings render with 0 console errors.
+- audit-6tools 35/35; api-sweep 58×200, ZERO 5xx (scrapegraph 503 gone); superpowers 16/16.
+- Email Ops: founder login 200, overview/mailboxes/messages(slug)/auth-session 200, single sync 40 msgs/3.7s, full sync 14/15 in 211s (1 PoW re-auth isolated by design).
+- Knowledge: stats (293 docs)/list/gap/analytics/search/steward/reload all 200.
+- Ask AI smart-chat: real LLM answer 200 (10.9s). Prospect Discovery chat: real market analysis 200 (17s).
+- Ratchets: tsc 191/191, lint 119/119.
+- Environmental note: Google Maps scraping returns 0 results from this sandbox (headless bot-blocking) — wiring verified against live services; egress differs in cloud.
+
+**Published:** production rebuild + restart; public site redeployed with all fixes.

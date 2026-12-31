@@ -13,6 +13,8 @@
  *   POST /bulk                    — Bulk business discovery
  *   POST /extract-email           — Extract email from a website
  */
+import fs from 'fs';
+import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import { safeGoto, UnsafeUrlError } from './url-guard';
@@ -27,7 +29,36 @@ app.use(express.json({ limit: '10mb' }));
 // ── Browser Pool ──
 let browserInstance: any = null;
 
-const CHROME_EXECUTABLE = '/home/z/.cache/puppeteer/chrome/linux-148.0.7778.97/chrome-linux64/chrome';
+// Resolve a Chrome executable robustly: env override → pinned version → any
+// cached puppeteer chrome (newest first) → chrome-headless-shell. The sandbox
+// rebuild wipes the browser cache, so a hard-pinned path breaks the service.
+function resolveChromeExecutable(): string {
+  const env = process.env.CHROME_PATH || process.env.PUPPETEER_EXECUTABLE_PATH;
+  if (env && fs.existsSync(env)) return env;
+  const pinned = '/home/z/.cache/puppeteer/chrome/linux-148.0.7778.97/chrome-linux64/chrome';
+  if (fs.existsSync(pinned)) return pinned;
+  const base = '/home/z/.cache/puppeteer/chrome';
+  try {
+    const dirs = fs.readdirSync(base)
+      .filter((d: string) => d.startsWith('linux-'))
+      .sort()
+      .reverse();
+    for (const d of dirs) {
+      const cand = path.join(base, d, 'chrome-linux64', 'chrome');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch { /* no cache */ }
+  const shell = '/home/z/.cache/puppeteer/chrome-headless-shell';
+  try {
+    const dirs = fs.readdirSync(shell).sort().reverse();
+    for (const d of dirs) {
+      const cand = path.join(shell, d, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch { /* no shell cache */ }
+  return pinned;
+}
+const CHROME_EXECUTABLE = resolveChromeExecutable();
 
 async function getBrowser() {
   if (!browserInstance || !browserInstance.isConnected()) {

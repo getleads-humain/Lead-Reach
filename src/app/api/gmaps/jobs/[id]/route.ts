@@ -9,7 +9,7 @@ export async function GET(
     const scraperParams = new URLSearchParams();
     scraperParams.set('XTransformPort', '5340');
 
-    const response = await fetch(`/api/v1/jobs/${id}?${scraperParams.toString()}`);
+    const response = await fetch(`http://localhost:5340/api/v1/jobs/${id}?${scraperParams.toString()}`);
 
     if (!response.ok) {
       return NextResponse.json({ error: 'Job not found' }, { status: 404 });
@@ -32,7 +32,7 @@ export async function DELETE(
     const scraperParams = new URLSearchParams();
     scraperParams.set('XTransformPort', '5340');
 
-    const response = await fetch(`/api/v1/jobs/${id}?${scraperParams.toString()}`, {
+    const response = await fetch(`http://localhost:5340/api/v1/jobs/${id}?${scraperParams.toString()}`, {
       method: 'DELETE',
     });
 

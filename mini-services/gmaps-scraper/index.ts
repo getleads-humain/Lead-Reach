@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 const SERVICE_DIR = __dirname;
-const PORT = 5340;
+const PORT = 5341; // gmaps-service (bun) owns 5340; this async-jobs API runs beside it
 const LOG_FILE = path.join(SERVICE_DIR, 'gmaps-scraper.log');
 
 let pythonProcess: ChildProcess | null = null;
@@ -18,7 +18,7 @@ function log(msg: string) {
 async function installDeps(): Promise<void> {
   return new Promise((resolve, reject) => {
     log('Installing Python dependencies...');
-    const pip = spawn('pip', ['install', '-r', path.join(SERVICE_DIR, 'requirements.txt')], {
+    const pip = spawn(fs.existsSync('/home/z/.venv/bin/pip') ? '/home/z/.venv/bin/pip' : 'pip', ['install', '-r', path.join(SERVICE_DIR, 'requirements.txt')], {
       cwd: SERVICE_DIR,
       stdio: ['ignore', fs.openSync(LOG_FILE, 'a'), fs.openSync(LOG_FILE, 'a')]
     });
@@ -61,7 +61,7 @@ function startServer(): void {
 
   const env = { ...process.env, PORT: String(PORT), HOST: '0.0.0.0' };
 
-  pythonProcess = spawn('python3', [
+  pythonProcess = spawn(fs.existsSync('/home/z/.venv/bin/python3') ? '/home/z/.venv/bin/python3' : 'python3', [
     '-m', 'uvicorn',
     'app.main:app',
     '--host', '0.0.0.0',

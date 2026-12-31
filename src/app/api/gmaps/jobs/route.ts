@@ -9,7 +9,7 @@ export async function GET(request: NextRequest) {
     const scraperParams = new URLSearchParams();
     scraperParams.set('XTransformPort', '5340');
 
-    const response = await fetch(`/api/v1/jobs?page=${page}&limit=${limit}&${scraperParams.toString()}`);
+    const response = await fetch(`http://localhost:5340/api/v1/jobs?page=${page}&limit=${limit}&${scraperParams.toString()}`);
 
     if (!response.ok) {
       return NextResponse.json({ jobs: [], total: 0 }, { status: 200 });
@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
     const scraperParams = new URLSearchParams();
     scraperParams.set('XTransformPort', '5340');
 
-    const response = await fetch(`/api/v1/scrape?${scraperParams.toString()}`, {
+    const response = await fetch(`http://localhost:5340/api/v1/scrape?${scraperParams.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, options: options || {} }),

@@ -29,7 +29,7 @@ export async function POST(request: NextRequest) {
     for (const chunk of chunks) {
       const fullQueries = chunk.map(q => location ? `${q} in ${location}` : q);
       const promises = fullQueries.map(q =>
-        fetch(`/api/v1/search?${searchParams.toString()}`, {
+        fetch(`http://localhost:5340/search?${searchParams.toString()}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: q, options: options || {} }),

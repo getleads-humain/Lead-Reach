@@ -17,7 +17,7 @@ export async function POST(request: NextRequest) {
     const searchParams = new URLSearchParams();
     searchParams.set('XTransformPort', '5340');
 
-    const response = await fetch(`/api/v1/grid?${searchParams.toString()}`, {
+    const response = await fetch(`http://localhost:5340/grid?${searchParams.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

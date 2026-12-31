@@ -14,7 +14,7 @@ export async function POST(request: NextRequest) {
 
     // Step 1: Search for the company on Google Maps
     const searchQuery = location ? `${companyName} ${location}` : companyName;
-    const searchResponse = await fetch(`/api/v1/search?${searchParams.toString()}`, {
+    const searchResponse = await fetch(`http://localhost:5340/search?${searchParams.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -73,7 +73,7 @@ export async function POST(request: NextRequest) {
     // Step 3: Enrich with email extraction if requested
     if (enrichOptions?.email && bestMatch.website) {
       try {
-        const emailResponse = await fetch(`/api/v1/extract-emails?${searchParams.toString()}`, {
+        const emailResponse = await fetch(`http://localhost:5340/extract-email?${searchParams.toString()}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ website_url: bestMatch.website }),

@@ -1,7 +1,8 @@
 import { spawn } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 
-const pythonService = spawn('python3', [
+const pythonService = spawn(fs.existsSync('/home/z/.venv/bin/python3') ? '/home/z/.venv/bin/python3' : 'python3', [
   '-m', 'uvicorn', 'app.main:app',
   '--host', '0.0.0.0',
   '--port', '5320',
