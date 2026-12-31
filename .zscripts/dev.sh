@@ -155,6 +155,7 @@ echo "[BUN] Setting up database..."
 bun run db:push
 log_step_end "bun run db:push"
 
+bash "$PROJECT_DIR/scripts/hide-locked-dirs.sh"
 log_step_start "Building Next.js for production"
 echo "[BUILD] Running next build (dev mode crashes with webpack OOM)..."
 export NODE_OPTIONS="--max-old-space-size=1024"
