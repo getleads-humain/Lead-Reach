@@ -231,12 +231,12 @@ export default function LandingPage() {
             </Badge>
 
             <h1 className="text-4xl sm:text-5xl lg:text-7xl font-bold text-foreground leading-tight tracking-tight">
-              AI Setters That Qualify &amp; Book{' '}
+              AI Sales Agents That Qualify &amp; Book{' '}
               <span className="text-gradient">While You Sleep</span>
             </h1>
 
             <p className="mt-6 text-lg sm:text-xl text-muted-foreground max-w-2xl mx-auto leading-relaxed">
-              Outperform human setters. 30-40% conversion vs 10-20%. 10,000+ leads/day. $97/mo vs $2,000/mo. Deploy AI setters that qualify, book, and follow up on autopilot.
+              Outperform human setters. 30-40% conversion vs 10-20%. 10,000+ leads/day. $97/mo vs $2,000/mo. Deploy AI sales agents that qualify, book, and follow up on autopilot.
             </p>
 
             <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -397,7 +397,7 @@ export default function LandingPage() {
               AI Setter Advantage
             </Badge>
             <h2 className="text-3xl sm:text-4xl font-bold text-foreground">
-              Outperform human setters.{' '}
+              AI agents that outperform human setters.{' '}
               <span className="text-gradient">At a fraction of the cost.</span>
             </h2>
           </div>
@@ -621,7 +621,7 @@ export default function LandingPage() {
             </Badge>
             <h2 className="text-3xl sm:text-4xl font-bold text-foreground">
               Meet your{' '}
-              <span className="text-gradient">AI workforce</span>
+              <span className="text-gradient">AI sales agents</span>
             </h2>
             <p className="mt-4 text-muted-foreground">
               8 specialized agents that collaborate autonomously to deliver qualified leads.

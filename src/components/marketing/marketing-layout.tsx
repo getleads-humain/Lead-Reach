@@ -165,7 +165,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* Product */}
             <div>
-              <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">Product</h4>
+              <p className="text-xs font-semibold text-foreground uppercase tracking-wider">Product</p>
               <ul className="mt-4 space-y-2.5">
                 <li><Link href="/#features" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Features</Link></li>
                 <li><Link href="/agent" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Agents</Link></li>
@@ -186,7 +186,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* Resources */}
             <div>
-              <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">Resources</h4>
+              <p className="text-xs font-semibold text-foreground uppercase tracking-wider">Resources</p>
               <ul className="mt-4 space-y-2.5">
                 <li><Link href="/blog" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Blog</Link></li>
                 <li><Link href="/docs" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Documentation</Link></li>
@@ -197,7 +197,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* Company */}
             <div>
-              <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">Company</h4>
+              <p className="text-xs font-semibold text-foreground uppercase tracking-wider">Company</p>
               <ul className="mt-4 space-y-2.5">
                 <li><Link href="/about" className="text-xs text-muted-foreground hover:text-foreground transition-colors">About</Link></li>
                 <li><Link href="/careers" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Careers</Link></li>
@@ -209,7 +209,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* Framework */}
             <div>
-              <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">Framework</h4>
+              <p className="text-xs font-semibold text-foreground uppercase tracking-wider">Framework</p>
               <ul className="mt-4 space-y-2.5">
                 <li><Link href="/agentic-framework" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Agentic System</Link></li>
                 <li><Link href="/agentic-framework#decision-making" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Decision Making</Link></li>
@@ -220,7 +220,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* Legal */}
             <div>
-              <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">Legal</h4>
+              <p className="text-xs font-semibold text-foreground uppercase tracking-wider">Legal</p>
               <ul className="mt-4 space-y-2.5">
                 <li><Link href="/privacy" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Privacy Policy</Link></li>
                 <li><Link href="/terms" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Terms of Service</Link></li>

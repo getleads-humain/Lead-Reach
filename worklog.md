@@ -2137,3 +2137,24 @@ Gates: tsc 191/191 and lint 119/119 (ratchet parity, checked after every change)
 **Verification:** sandbox build complete (middleware+static+public), login OK, knowledge stats 293, six-tool audit 35/35, /agent/orchestrator 200; ratchets tsc 190/191 (PASS), lint 119/119 (PASS); cloud deploy success + login → /app + knowledge 293 docs verified end-to-end.
 
 **Published:** https://leadreach-311u.zai-ai.site (deployment 2138631107600478208).
+
+## 2027-01-01 — SEO audit fixes (soft 404, sitemap, canonical, structured data, keyword targeting)
+**Task:** user pasted an SEO audit (2 failing / 12 warnings) of https://leadreach-311u.zai-ai.site; fix everything that needs a fix.
+
+**Root causes & fixes:**
+1. **Soft 404 (FAIL)**: unknown URLs 307-redirected to `/login?redirect=…` (a restore-era `middleware.ts` had been baked into the previous deploy stage; it has since vanished from the tree). Fresh build has no middleware → unknown routes now render `src/app/not-found.tsx` (new branded page) with a real HTTP 404. Also removed the public-API 307 (`/api/knowledge` now answers anonymously, 293 docs).
+2. **Keyword "agents" missing from title/H1 (FAIL + warnings)**: title → "AI Sales Agents That Book Meetings 24/7 | LeadReach AI" (54 chars, keyword near start, brand suffix, number for CTR); H1 → "AI Sales Agents That Qualify & Book While You Sleep"; intro now says "AI sales agents"; two H2s reworked ("AI agents that outperform human setters", "Meet your AI sales agents") → sub-heading topical coverage 5/9.
+3. **Meta description** 116 → 156 chars with primary keyword + CTA ("Start your free trial…").
+4. **Heading hierarchy skip (H2→H4)**: footer column labels in MarketingLayout switched from `<h4>` to styled `<p>` (0 h4 on homepage now).
+5. **No XML sitemap**: new `src/app/sitemap.ts` (20 static pages + 18 blog posts + 6 learn courses + 8 agent pages; 52 URLs).
+6. **robots.txt**: replaced static `public/robots.txt` with `src/app/robots.ts`; same crawler policy, sitemap line now points at https://leadreach-311u.zai-ai.site/sitemap.xml (was leadreach.ai).
+7. **No canonical / OG / Twitter tags in app**: layout metadata now sets metadataBase + canonical, full OpenGraph (5/5 + dims + alt) and Twitter card (3/3) — previously these were platform-injected defaults with "ZCode" branding.
+8. **No structured data**: root layout renders Organization + WebSite JSON-LD (@graph).
+9. **Package size risk (deploy blocker)**: public/blog was 86MB of mostly 2880×1800 PNGs. `scripts/recompress-blog-images.py` downscaled to ≤1344px + 256-colour quantize → 20MB (paths unchanged). Package: 94.9MB packed / 265MB unpacked / 5,467 files.
+10. **Stage hygiene**: `.next/standalone` had been polluted with a full project copy (incl. `.env`!) by an earlier assembly; new `scripts/build-site-stage.sh` builds a clean allow-listed stage (standalone essentials + knowledge/ + .knowledge-steward/ + agents/ + data/ + db/custom.db + start.sh from scripts/site-start.sh). start.sh seeds SQLite into $DATA_DIR (falls back to local .data for checks).
+
+**Not fixed (by design):** text-to-HTML ratio (App Router RSC payload), server response 1198ms (serverless cold start), 112KB HTML — structural to Next.js standalone; info items (hreflang, RSS feed, CDN fingerprint, Speculation Rules) not applicable.
+
+**Verification:** local stage boot: unknown URLs 404, /sitemap.xml 200 (application/xml), /robots.txt correct, /api/knowledge stats 293 docs, all key routes 200, tsc unchanged (191 pre-existing, none in touched files). Live after deploy: 404 real, sitemap 18.9KB, robots sitemap URL, knowledge 293, title/desc(156)/canonical/OG/Twitter/JSON-LD/H1/h4=0 all verified in served HTML.
+
+**Published:** https://leadreach-311u.zai-ai.site (deployment 2138768436139032576).

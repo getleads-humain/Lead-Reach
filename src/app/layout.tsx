@@ -17,13 +17,90 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://leadreach-311u.zai-ai.site";
+
+const PAGE_TITLE = "AI Sales Agents That Book Meetings 24/7 | LeadReach AI";
+const PAGE_DESCRIPTION =
+  "Autonomous AI sales agents that discover, enrich, qualify and engage leads across 17+ channels — 24/7. Start your free trial and wake up to booked meetings.";
+
 export const metadata: Metadata = {
-  title: "LeadReach AI - Agentic Lead Generation Platform",
-  description: "AI-powered lead generation platform with agentic workflow. Discover, enrich, qualify, and engage leads autonomously.",
-  keywords: ["Lead Generation", "AI", "Agentic", "B2B", "Sales Intelligence"],
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: PAGE_TITLE,
+    template: "%s | LeadReach AI",
+  },
+  description: PAGE_DESCRIPTION,
+  keywords: [
+    "AI sales agents",
+    "AI agents",
+    "agentic lead generation",
+    "lead generation platform",
+    "AI setter",
+    "B2B sales automation",
+    "Sales Intelligence",
+  ],
+  alternates: {
+    canonical: "/",
+  },
+  openGraph: {
+    type: "website",
+    url: "/",
+    siteName: "LeadReach AI",
+    title: PAGE_TITLE,
+    description: PAGE_DESCRIPTION,
+    images: [
+      {
+        url: "/logo.png",
+        width: 512,
+        height: 512,
+        alt: "LeadReach AI — agentic lead generation platform",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: PAGE_TITLE,
+    description: PAGE_DESCRIPTION,
+    images: ["/logo.png"],
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
   icons: {
     icon: "/logo.png",
   },
+};
+
+// ── Structured data (Schema.org JSON-LD) ─────────────────────────────
+// Organization + WebSite entities for the homepage, per Google's
+// structured data guidelines. Kept in the root layout so every marketing
+// page shares the same authoritative entity graph.
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": `${SITE_URL}/#organization`,
+      name: "LeadReach AI",
+      url: SITE_URL,
+      logo: `${SITE_URL}/logo.png`,
+      description:
+        "Agentic lead generation platform: autonomous AI sales agents that discover, enrich, qualify and engage B2B leads.",
+      sameAs: [
+        "https://github.com/getleads-humain/Lead-Reach",
+        "https://www.linkedin.com/showcase/lead-reach-ai-corp/",
+        "https://orcid.org/0009-0000-3925-4823",
+      ],
+    },
+    {
+      "@type": "WebSite",
+      "@id": `${SITE_URL}/#website`,
+      name: "LeadReach AI",
+      url: SITE_URL,
+      publisher: { "@id": `${SITE_URL}/#organization` },
+    },
+  ],
 };
 
 export default function RootLayout({
@@ -36,6 +113,10 @@ export default function RootLayout({
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased bg-background text-foreground`}
       >
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }}
+        />
         <ThemeProvider
           attribute="class"
           defaultTheme="dark"
