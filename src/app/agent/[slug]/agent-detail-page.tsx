@@ -269,7 +269,7 @@ export function AgentDetailPage({ agent }: { agent: AgentDetailFull }) {
                     <CardContent>
                       <p className="text-sm text-foreground/70 leading-relaxed italic">{agent.config.systemPromptSummary}</p>
                       <p className="text-[11px] text-muted-foreground/60 mt-3">
-                        Full {agent.config.systemPromptFull.split(/\s+/).length}-word system prompt available in the <strong className="text-foreground">Prompts</strong> tab.
+                        Full {(agent.config.systemPromptFull ?? '').split(/\s+/).filter(Boolean).length}-word system prompt available in the <strong className="text-foreground">Prompts</strong> tab.
                       </p>
                     </CardContent>
                   </Card>
@@ -754,13 +754,13 @@ export function AgentDetailPage({ agent }: { agent: AgentDetailFull }) {
                     <ScrollText className="h-4 w-4" style={{ color: agent.color }} />
                     Full System Prompt
                     <Badge variant="outline" className="text-[9px] border-emerald-500/20 text-emerald-400 bg-emerald-500/5 ml-2">
-                      {agent.config.systemPromptFull.split(/\s+/).length} words
+                      {(agent.config.systemPromptFull ?? '').split(/\s+/).filter(Boolean).length} words
                     </Badge>
                   </CardTitle>
                 </CardHeader>
                 <CardContent>
                   <div className="rounded-lg border border-border/30 bg-black/10 dark:bg-black/30 p-4 max-h-[600px] overflow-y-auto">
-                    <RichText text={agent.config.systemPromptFull} />
+                    <RichText text={agent.config.systemPromptFull ?? ''} />
                   </div>
                 </CardContent>
               </Card>
@@ -1249,7 +1249,7 @@ export function AgentDetailPage({ agent }: { agent: AgentDetailFull }) {
                     </div>
                     <p className="text-sm text-foreground/70 leading-relaxed italic">{agent.config.systemPromptSummary}</p>
                     <p className="text-[11px] text-muted-foreground/60 mt-2">
-                      Full {agent.config.systemPromptFull.split(/\s+/).length}-word prompt available in the Prompts tab.
+                      Full {(agent.config.systemPromptFull ?? '').split(/\s+/).filter(Boolean).length}-word prompt available in the Prompts tab.
                     </p>
                   </div>
 
