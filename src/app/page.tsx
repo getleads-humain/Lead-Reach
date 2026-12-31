@@ -41,6 +41,45 @@ import {
   PhoneCall,
 } from 'lucide-react';
 
+const faqStructuredData = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  mainEntity: [
+    {
+      "@type": "Question",
+      name: "What is LeadReach AI and how does it work?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "LeadReach AI is an agentic B2B lead generation platform that deploys 8 specialized AI agents — Atlas (Orchestrator), Scout (Discovery), Forge (Enrichment), Sage (Research), Judge (Qualification), Bard (Outreach), Flow (Pipeline), and Echo (Reporting) — to autonomously discover, enrich, qualify, and engage leads across 17+ channels. You define your Ideal Customer Profile, deploy the agents, and they run the pipeline end-to-end while you monitor everything in a real-time workspace dashboard.",
+      },
+    },
+    {
+      "@type": "Question",
+      name: "Is there a free trial? What's included?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "Yes — a 14-day free trial on all paid plans with full feature access, no credit card required. You get all 8 AI agents, all 17+ research channels, enrichment and scoring, outreach composition, and the complete pipeline workspace. After the trial you can subscribe or move to the free Launchpad plan (2 agents, 100 leads/month), and every paid plan carries a 30-day money-back guarantee.",
+      },
+    },
+    {
+      "@type": "Question",
+      name: "What kind of results can I expect, and how quickly?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "Typical benchmarks from the customer base: 5-10x more qualified leads discovered per week than manual prospecting, 3x higher outreach reply rates from deep personalization, and 60% less time spent on research and list building. First qualified leads usually appear within 24 hours of pipeline deployment, a fully enriched pipeline of 500+ leads in 2-4 weeks, and closed revenue attribution in 4-8 weeks.",
+      },
+    },
+    {
+      "@type": "Question",
+      name: "How do the 8 AI agents work together?",
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: "Atlas coordinates the workflow: Scout finds prospects matching your ICP across 17+ channels, Forge enriches their profiles with firmographic and technographic data, Sage performs deep company research, Judge scores and qualifies each lead against your ICP, Bard crafts personalized outreach, Flow manages pipeline stages and follow-ups, and Echo analyzes results and feeds insights back. The result is an SDR team that works 24/7 with full visibility for you.",
+      },
+    },
+  ],
+};
+
 const TRUSTED_COMPANIES = [
   'TechCorp', 'FinEdge', 'DataVault', 'ScaleUp', 'NexusAI',
   'CloudPeak', 'GrowthLabs', 'SalesForge',
@@ -240,46 +279,48 @@ export default function LandingPage() {
             </p>
 
             <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
-              <Link href="/app">
-                <Button size="lg" className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold glow-emerald text-base px-8 h-12">
+              <Button size="lg" asChild className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold glow-emerald text-base px-8 h-12">
+                <Link href="/app">
                   Start Free Trial
                   <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
+                </Link>
+              </Button>
               <Button size="lg" variant="outline" className="border-border/50 text-foreground hover:bg-secondary/50 text-base px-8 h-12">
                 <Play className="mr-2 h-4 w-4" />
                 Watch Demo
               </Button>
               {/* Email Ops Console — founder-only agentic mail system (15 dedicated agent inboxes) */}
-              <Link href="/email-ops">
-                <Button
-                  size="lg"
-                  variant="outline"
-                  className="group gap-2 border-violet-500/40 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-200 text-base px-8 h-12 transition-all duration-300"
-                >
+              <Button
+                size="lg"
+                variant="outline"
+                asChild
+                className="group gap-2 border-violet-500/40 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-200 text-base px-8 h-12 transition-all duration-300"
+              >
+                <Link href="/email-ops">
                   <Mail className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
                   Email Ops Console
                   <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-violet-400/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-600/90 dark:text-violet-300/90">
                     <Shield className="h-2.5 w-2.5" />
                     Founder
                   </span>
-                </Button>
-              </Link>
+                </Link>
+              </Button>
               {/* Comms Ops Console — founder-only SMS & voice ops (AgenticMail) */}
-              <Link href="/comms-ops">
-                <Button
-                  size="lg"
-                  variant="outline"
-                  className="group gap-2 border-emerald-500/40 bg-gradient-to-r from-emerald-500/10 to-teal-500/10 text-emerald-600 dark:text-emerald-300 hover:from-emerald-500/20 hover:to-teal-500/20 hover:border-emerald-400/60 hover:text-emerald-700 dark:hover:text-emerald-200 text-base px-8 h-12 transition-all duration-300"
-                >
+              <Button
+                size="lg"
+                variant="outline"
+                asChild
+                className="group gap-2 border-emerald-500/40 bg-gradient-to-r from-emerald-500/10 to-teal-500/10 text-emerald-600 dark:text-emerald-300 hover:from-emerald-500/20 hover:to-teal-500/20 hover:border-emerald-400/60 hover:text-emerald-700 dark:hover:text-emerald-200 text-base px-8 h-12 transition-all duration-300"
+              >
+                <Link href="/comms-ops">
                   <PhoneCall className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
                   Comms Ops
                   <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-600/90 dark:text-emerald-300/90">
                     <Shield className="h-2.5 w-2.5" />
                     SMS · Voice
                   </span>
-                </Button>
-              </Link>
+                </Link>
+              </Button>
             </div>
 
             {/* Stats */}
@@ -645,12 +686,12 @@ export default function LandingPage() {
           </div>
 
           <div className="mt-10 text-center">
-            <Link href="/app">
-              <Button variant="outline" className="border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/10 hover:text-emerald-400 hover:border-emerald-500/30 transition-all duration-200">
+            <Button variant="outline" asChild className="border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/10 hover:text-emerald-400 hover:border-emerald-500/30 transition-all duration-200">
+              <Link href="/app">
                 Explore All Agents
                 <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
+              </Link>
+            </Button>
           </div>
         </div>
       </section>
@@ -707,17 +748,16 @@ export default function LandingPage() {
                     ))}
                   </ul>
 
-                  <Link href="/pricing" className="block mt-8">
-                    <Button
-                      className={`w-full font-semibold transition-all duration-200 ${
-                        tier.highlighted
-                          ? 'bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white glow-emerald-sm'
-                          : 'bg-secondary hover:bg-secondary/80 text-foreground'
-                      }`}
-                    >
-                      {tier.cta}
-                    </Button>
-                  </Link>
+                  <Button
+                    asChild
+                    className={`mt-8 w-full font-semibold transition-all duration-200 ${
+                      tier.highlighted
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white glow-emerald-sm'
+                        : 'bg-secondary hover:bg-secondary/80 text-foreground'
+                    }`}
+                  >
+                    <Link href="/pricing">{tier.cta}</Link>
+                  </Button>
                 </CardContent>
               </Card>
             ))}
@@ -769,6 +809,75 @@ export default function LandingPage() {
         </div>
       </section>
 
+      {/* FAQ — GEO/SEO: question-based headings, liftable answers, FAQPage JSON-LD */}
+      <section className="py-20 lg:py-24 border-t border-border/20" aria-labelledby="faq-heading">
+        <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+          <div className="text-center mb-12">
+            <h2 id="faq-heading" className="text-3xl sm:text-4xl font-bold text-foreground">
+              Frequently asked questions about our{' '}
+              <span className="text-gradient">AI sales agents</span>
+            </h2>
+          </div>
+          <div className="space-y-10">
+            <div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">
+                What is LeadReach AI and how does it work?
+              </h3>
+              <p className="text-muted-foreground leading-relaxed">
+                LeadReach AI is an agentic B2B lead generation platform that deploys 8 specialized AI
+                agents — Atlas (Orchestrator), Scout (Discovery), Forge (Enrichment), Sage (Research),
+                Judge (Qualification), Bard (Outreach), Flow (Pipeline), and Echo (Reporting) — to
+                autonomously discover, enrich, qualify, and engage leads across 17+ channels. You
+                define your Ideal Customer Profile, deploy the agents, and they run the pipeline
+                end-to-end while you monitor everything in a real-time workspace dashboard.
+              </p>
+            </div>
+            <div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">
+                Is there a free trial? What&apos;s included?
+              </h3>
+              <p className="text-muted-foreground leading-relaxed">
+                Yes — a 14-day free trial on all paid plans with full feature access, no credit card
+                required. You get all 8 AI agents, all 17+ research channels, enrichment and scoring,
+                outreach composition, and the complete pipeline workspace. After the trial you can
+                subscribe or move to the free Launchpad plan (2 agents, 100 leads/month), and every
+                paid plan carries a 30-day money-back guarantee.
+              </p>
+            </div>
+            <div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">
+                What kind of results can I expect, and how quickly?
+              </h3>
+              <p className="text-muted-foreground leading-relaxed">
+                Typical benchmarks from the customer base: 5-10x more qualified leads discovered per
+                week than manual prospecting, 3x higher outreach reply rates from deep
+                personalization, and 60% less time spent on research and list building. First
+                qualified leads usually appear within 24 hours of pipeline deployment, a fully
+                enriched pipeline of 500+ leads in 2-4 weeks, and closed revenue attribution in
+                4-8 weeks.
+              </p>
+            </div>
+            <div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">
+                How do the 8 AI agents work together?
+              </h3>
+              <p className="text-muted-foreground leading-relaxed">
+                Atlas coordinates the workflow: Scout finds prospects matching your ICP across 17+
+                channels, Forge enriches their profiles with firmographic and technographic data,
+                Sage performs deep company research, Judge scores and qualifies each lead against
+                your ICP, Bard crafts personalized outreach, Flow manages pipeline stages and
+                follow-ups, and Echo analyzes results and feeds insights back. The result is an
+                SDR team that works 24/7 with full visibility for you.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(faqStructuredData) }}
+      />
+
       {/* Final CTA Section */}
       <section className="py-20 lg:py-28 border-t border-border/20">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
@@ -785,12 +894,12 @@ export default function LandingPage() {
                 Join hundreds of sales teams using autonomous AI agents to fill their pipeline with qualified leads on autopilot.
               </p>
               <div className="mt-8">
-                <Link href="/app">
-                  <Button size="lg" className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold glow-emerald text-base px-10 h-12">
+                <Button size="lg" asChild className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold glow-emerald text-base px-10 h-12">
+                  <Link href="/app">
                     Start Free Trial
                     <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
+                  </Link>
+                </Button>
               </div>
             </div>
           </div>

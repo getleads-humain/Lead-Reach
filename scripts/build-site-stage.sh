@@ -23,6 +23,16 @@ mkdir -p "$STAGE"
 # 1. Next.js standalone essentials (build output + traced node_modules)
 cp -r "$ROOT/.next/standalone/." "$STAGE/"
 
+# 1b. Prune traced artifacts the runtime never loads. Turbopack's file
+#     tracing pulls vendor/, lib/, src/, upload/, docs/, data/, knowledge/
+#     etc. into standalone whenever server code references them; the
+#     deployed server reads none of them (verified live). Whitelist keeps
+#     the package ~95MB instead of ~200MB+.
+find "$STAGE" -mindepth 1 -maxdepth 1 \
+  ! -name 'server.js' ! -name 'package.json' \
+  ! -name '.next' ! -name 'node_modules' ! -name 'public' \
+  -exec rm -rf {} +
+
 # 2. Runtime filesystem sources the knowledge base reads from process.cwd()
 cp -r "$ROOT/knowledge" "$STAGE/knowledge"
 cp -r "$ROOT/.knowledge-steward" "$STAGE/.knowledge-steward"

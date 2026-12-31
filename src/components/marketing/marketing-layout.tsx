@@ -66,23 +66,24 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
             {/* CTA + Mobile Menu */}
             <div className="flex items-center gap-3">
               {/* Email Ops Console — founder-only agentic mail system */}
-              <Link href="/email-ops" aria-label="Email Ops Console (founder access)">
-                <Button
-                  variant="outline"
-                  className="group gap-2 border-violet-500/30 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/50 hover:text-violet-700 dark:hover:text-violet-200 transition-all duration-300"
-                >
+              <Button
+                variant="outline"
+                asChild
+                className="group gap-2 border-violet-500/30 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/50 hover:text-violet-700 dark:hover:text-violet-200 transition-all duration-300"
+              >
+                <Link href="/email-ops" aria-label="Email Ops Console (founder access)">
                   <Mail className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
                   <span className="hidden sm:inline text-violet-600 dark:text-violet-300">Email Ops</span>
-                </Button>
-              </Link>
-              <Link href="/app">
-                <Button className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold transition-all duration-200 glow-emerald-sm">
-                  Launch Platform
-                </Button>
-              </Link>
+                </Link>
+              </Button>
+              <Button asChild className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold transition-all duration-200 glow-emerald-sm">
+                <Link href="/app">Launch Platform</Link>
+              </Button>
               <Button
                 variant="ghost"
                 size="icon"
+                aria-label="Toggle navigation menu"
+                aria-expanded={mobileMenuOpen}
                 className="md:hidden text-muted-foreground hover:text-foreground"
                 onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
               >
@@ -125,7 +126,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1">{children}</main>
+      <main id="main-content" className="flex-1">{children}</main>
 
       {/* Learn hub — free Hugging Face courses (public visitors only).
           Rendered once here so the landing page and every other marketing

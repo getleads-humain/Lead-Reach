@@ -2158,3 +2158,21 @@ Gates: tsc 191/191 and lint 119/119 (ratchet parity, checked after every change)
 **Verification:** local stage boot: unknown URLs 404, /sitemap.xml 200 (application/xml), /robots.txt correct, /api/knowledge stats 293 docs, all key routes 200, tsc unchanged (191 pre-existing, none in touched files). Live after deploy: 404 real, sitemap 18.9KB, robots sitemap URL, knowledge 293, title/desc(156)/canonical/OG/Twitter/JSON-LD/H1/h4=0 all verified in served HTML.
 
 **Published:** https://leadreach-311u.zai-ai.site (deployment 2138768436139032576).
+
+## 2027-01-01 (cont.) — Accessibility + GEO audit fixes
+**Task:** user pasted an accessibility (2 failing / 2 warnings) + GEO (AI Answer Engines, score 51) audit; fix what actually needs fixing.
+
+**Stale findings (already fixed by the SEO deploy minutes earlier):** GEO "No JSON-LD" (2 blocks live: Organization+WebSite), heading-outline skip (sequence now h1→h2→h3 with zero skips).
+
+**Real fixes:**
+1. **Button without accessible name (FAIL)**: the mobile hamburger button in MarketingLayout had no label → added `aria-label="Toggle navigation menu"` + `aria-expanded`.
+2. **Invalid interactive nesting ×11 (FAIL)**: `<a><button>` from `<Link><Button/></Link>` wrappers (hero CTAs, nav CTAs, 4 pricing card CTAs, final CTA) → converted to `<Button asChild><Link/></Button>` (Radix Slot) in page.tsx + marketing-layout.tsx. 0 anchor>button / anchor>anchor cases now.
+3. **Skip-to-content link (warning)**: added "Skip to main content" link as first body element in root layout, targets `#main-content` (id added to MarketingLayout `<main>`).
+4. **GEO question headings + FAQ coverage (warnings)**: new visible FAQ section on the homepage (4 Q&As sourced from src/lib/faq/faq-data.ts — no invented claims) + FAQPage JSON-LD.
+5. **Stage bloat regression caught**: Turbopack file tracing re-pulls vendor/ (161M), lib/, src/, upload/, docs/ into .next/standalone on every rebuild → stage grew to 546M. build-site-stage.sh now whitelist-prunes the standalone copy (keeps server.js/package.json/.next/node_modules/public) → 272M / 5,415 files, package back under limits.
+
+**Not fixed (not applicable to a homepage):** machine-readable dates + author attribution (article-level signals — belong on blog posts), tab/accordion content-visibility (the 2 flagged regions are the Learn dialog trigger and the mobile-only nav — navigation, not content), optional GEO surfaces (llms.txt, .md endpoint, A2A/MCP, Content-Signal).
+
+**Verification:** local stage boot + live: 0 unnamed buttons, 0 invalid nestings, skip link present, main id present, 44 headings 0 skips, JSON-LD [Organization, WebSite, FAQPage], 4 question headings, knowledge 293 docs, 404 real, sitemap 200.
+
+**Published:** https://leadreach-311u.zai-ai.site (deployment 2138772932407754752).
