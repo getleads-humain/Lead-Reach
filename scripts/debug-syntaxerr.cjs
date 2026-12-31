@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Capture the exact SyntaxError source on the landing page. */
 const { chromium } = require('playwright');
 

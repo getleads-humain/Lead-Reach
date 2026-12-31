@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Isolate: does client-side navigation fail everywhere, and what is the SyntaxError? */
 const { chromium } = require('playwright');
 

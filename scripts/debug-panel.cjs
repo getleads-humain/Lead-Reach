@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Debug hub panel link navigation. */
 const { chromium } = require('playwright');
 

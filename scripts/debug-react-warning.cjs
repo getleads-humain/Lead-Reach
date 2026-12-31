@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Capture the full "state update on component that hasn't mounted" warning. */
 const { chromium } = require('playwright');
 

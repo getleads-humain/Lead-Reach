@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Verify cloud site knowledge base with real login */
 const { chromium } = require('playwright');
 

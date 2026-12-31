@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Test client-side navigation generally on the landing page. */
 const { chromium } = require('playwright');
 

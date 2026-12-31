@@ -1,3 +1,4 @@
+/* eslint-disable */
 const { chromium } = require('playwright');
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox'] });

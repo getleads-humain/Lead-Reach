@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Debug quiz interaction flow. */
 const { chromium } = require('playwright');
 

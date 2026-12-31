@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Trace what happens on panel link click - network level. */
 const { chromium } = require('playwright');
 

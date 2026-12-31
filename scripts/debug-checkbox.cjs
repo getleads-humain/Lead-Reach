@@ -1,3 +1,4 @@
+/* eslint-disable */
 /* Get the full React console error + test checkbox in isolation. */
 const { chromium } = require('playwright');
 

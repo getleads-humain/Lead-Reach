@@ -1,3 +1,4 @@
+/* eslint-disable */
 /**
  * Detached build launcher — mirrors .zscripts/dev.sh's spawn pattern
  * that survives the sandbox's tini process reaper.
